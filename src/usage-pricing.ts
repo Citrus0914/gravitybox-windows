@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { atomicJson, readOptionalJson } from './files.js';
+import { atomicJson, readOptionalJson, sanitizeError } from './files.js';
+import { ProxyConnectError, fetchBoundedViaProxy, resolveProxyForUrl } from './net-proxy.js';
 import { APP_VERSION } from './version.js';
 import {
   FEED_MODEL_KEYS,
@@ -188,32 +189,20 @@ export function assertAllowedPricingFeedUrl(rawUrl: unknown): string {
   throw new Error(bt('pricing.err.https_trusted_only'));
 }
 
-async function fetchBoundedPricingFeed(initialUrl: string, signal: AbortSignal): Promise<Uint8Array> {
-  let currentUrl = assertAllowedPricingFeedUrl(initialUrl);
-  const initialIsHttps = new URL(currentUrl).protocol === 'https:';
-  let res: Response | null = null;
-  for (let hop = 0; hop <= MAX_PRICING_FEED_REDIRECTS; hop += 1) {
-    res = await fetch(currentUrl, {
-      signal,
-      redirect: 'manual',
-      headers: { 'User-Agent': `GravityBox/${APP_VERSION}` },
-    });
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers?.get?.('location');
-      if (!loc) throw new Error(`HTTP ${res.status}`);
-      const nextUrl = assertAllowedPricingFeedUrl(new URL(loc, currentUrl).href);
-      const parsedNext = new URL(nextUrl);
-      if (initialIsHttps && parsedNext.protocol !== 'https:') {
-        throw new Error(bt('pricing.err.https_trusted_only'));
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-    break;
-  }
-  if (!res) throw new Error(bt('pricing.err.url_invalid'));
+async function fetchSingleHopDirect(
+  currentUrl: string,
+  initialIsHttps: boolean,
+  signal: AbortSignal
+): Promise<{ status: number; location: string | null; bodyBytes: Uint8Array }> {
+  const res = await fetch(currentUrl, {
+    signal,
+    redirect: 'manual',
+    headers: { 'User-Agent': `GravityBox/${APP_VERSION}` },
+  });
   if (res.status >= 300 && res.status < 400) {
-    throw new Error(bt('pricing.err.too_many_redirects'));
+    const loc = res.headers?.get?.('location') ?? null;
+    await res.body?.cancel?.().catch(() => {});
+    return { status: res.status, location: loc, bodyBytes: new Uint8Array(0) };
   }
   if (res.url) {
     const verifiedFinal = assertAllowedPricingFeedUrl(res.url);
@@ -251,13 +240,81 @@ async function fetchBoundedPricingFeed(initialUrl: string, signal: AbortSignal):
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    return merged;
+    return { status: res.status, location: null, bodyBytes: merged };
   }
   const rawBuf = await res.arrayBuffer();
   if (rawBuf.byteLength > MAX_PRICING_FEED_BYTES) {
     throw new Error(bt('pricing.err.response_too_large'));
   }
-  return new Uint8Array(rawBuf);
+  return { status: res.status, location: null, bodyBytes: new Uint8Array(rawBuf) };
+}
+
+async function fetchBoundedPricingFeed(initialUrl: string, signal: AbortSignal): Promise<Uint8Array> {
+  let currentUrl = assertAllowedPricingFeedUrl(initialUrl);
+  const initialIsHttps = new URL(currentUrl).protocol === 'https:';
+  const headers = { 'User-Agent': `GravityBox/${APP_VERSION}` };
+  let lastStatus = 0;
+
+  for (let hop = 0; hop <= MAX_PRICING_FEED_REDIRECTS; hop += 1) {
+    const targetUrl = new URL(currentUrl);
+    const proxyUrl = await resolveProxyForUrl(targetUrl);
+    let hopResult: { status: number; location: string | null; bodyBytes: Uint8Array };
+
+    if (proxyUrl) {
+      try {
+        hopResult = await fetchBoundedViaProxy(targetUrl, proxyUrl, {
+          headers,
+          signal,
+          maxBytes: MAX_PRICING_FEED_BYTES,
+          tooLargeMessage: bt('pricing.err.response_too_large'),
+        });
+      } catch (err) {
+        if (err instanceof ProxyConnectError && !signal.aborted) {
+          hopResult = await fetchSingleHopDirect(currentUrl, initialIsHttps, signal);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      hopResult = await fetchSingleHopDirect(currentUrl, initialIsHttps, signal);
+    }
+
+    lastStatus = hopResult.status;
+    if (hopResult.status >= 300 && hopResult.status < 400) {
+      if (!hopResult.location) throw new Error(`HTTP ${hopResult.status}`);
+      const nextUrl = assertAllowedPricingFeedUrl(new URL(hopResult.location, currentUrl).href);
+      const parsedNext = new URL(nextUrl);
+      if (initialIsHttps && parsedNext.protocol !== 'https:') {
+        throw new Error(bt('pricing.err.https_trusted_only'));
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    if (hopResult.status < 200 || hopResult.status >= 300) {
+      throw new Error(`HTTP ${hopResult.status}`);
+    }
+    return hopResult.bodyBytes;
+  }
+
+  if (lastStatus >= 300 && lastStatus < 400) {
+    throw new Error(bt('pricing.err.too_many_redirects'));
+  }
+  throw new Error(bt('pricing.err.url_invalid'));
+}
+
+function formatPricingSyncError(err: unknown): string {
+  if (err instanceof Error) {
+    const cause = (err as Error & { cause?: unknown }).cause;
+    const causeMsg = cause instanceof Error
+      ? (cause.message || (cause as NodeJS.ErrnoException).code || '')
+      : (typeof cause === 'string' ? cause : '');
+    const base = err.message || String(err);
+    if (causeMsg && !base.includes(causeMsg)) {
+      return sanitizeError(`${base}: ${causeMsg}`);
+    }
+    return sanitizeError(base);
+  }
+  return sanitizeError(String(err));
 }
 
 export async function executeRemotePricingSync(options: {
@@ -271,7 +328,7 @@ export async function executeRemotePricingSync(options: {
   let lastError: any = null;
   for (const targetUrl of candidateUrls) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
+    const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const rawBytes = await fetchBoundedPricingFeed(targetUrl, controller.signal);
       const data = JSON.parse(new TextDecoder('utf-8').decode(rawBytes));
@@ -326,7 +383,7 @@ export async function executeRemotePricingSync(options: {
   state.lastCheckAt = now;
   state.lastSyncSuccess = false;
   state.lastCheckSuccess = false;
-  state.lastSyncError = lastError?.message ?? String(lastError);
+  state.lastSyncError = formatPricingSyncError(lastError);
   await atomicJson(pricingSyncStatePath, {
     lastCheckAt: now,
     lastCheckSuccess: false,

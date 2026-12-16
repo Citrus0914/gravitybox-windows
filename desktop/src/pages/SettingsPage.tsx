@@ -55,7 +55,7 @@ export const SettingsPage: React.FC<{ store: GravityBoxStore }> = ({ store }) =>
         appliedCount?: number;
       }>('pricing_sync_check');
       if (res.synced === false) {
-        store.showToast(res.error || t('settings.pricing_sync.update_failed'), true);
+        store.showToast(res.error || t('settings.pricing_sync.default_error'), true);
       } else {
         store.showToast(t('settings.pricing_sync.synced', { count: res.count ?? res.appliedCount ?? 0 }));
       }
